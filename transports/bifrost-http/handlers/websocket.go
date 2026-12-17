@@ -33,6 +33,8 @@ type WebSocketClient struct {
 	roleID     uint
 	hasRole    bool
 	localAdmin bool
+	userID     string
+	isAPIKey   bool
 
 	// closed is set under mu once the connection's owning handler is done with
 	// it. It cannot be inferred from conn: fasthttp hands the upgrade handler a
@@ -151,6 +153,8 @@ func (h *WebSocketHandler) connectStream(ctx *fasthttp.RequestCtx) {
 		}
 		client.roleID, client.hasRole = notificationRoleID(ctx)
 		client.localAdmin, _ = ctx.UserValue(schemas.IsLocalAdminContextKey).(bool)
+		client.userID, _ = ctx.UserValue(schemas.BifrostContextKeyUserID).(string)
+		client.isAPIKey, _ = ctx.UserValue(schemas.IsAPIKeyAuthContextKey).(bool)
 
 		// Register new client
 		h.mu.Lock()
@@ -364,6 +368,49 @@ func (h *WebSocketHandler) BroadcastMarshaledMessage(data []byte) {
 			logger.Error("failed to send message to client: %v", err)
 		}
 	}
+}
+
+// BroadcastMarshaledMessageTo sends data only to the connected clients allow accepts, for messages not every
+// signed-in user may see. allow runs while the client list is locked, so it must be quick and must not call
+// back into the handler. A client's identity is the one it connected with (see RoleID and IsLocalAdmin).
+func (h *WebSocketHandler) BroadcastMarshaledMessageTo(data []byte, allow func(client *WebSocketClient) bool) {
+	h.mu.RLock()
+	clients := make([]*WebSocketClient, 0, len(h.clients))
+	for _, client := range h.clients {
+		if allow(client) {
+			clients = append(clients, client)
+		}
+	}
+	h.mu.RUnlock()
+
+	for _, client := range clients {
+		if err := h.sendMessageSafely(client, websocket.TextMessage, data); err != nil && !errors.Is(err, errWebSocketClientClosed) {
+			logger.Error("failed to send message to client: %v", err)
+		}
+	}
+}
+
+// RoleID returns the role the client authenticated with when it connected, and false when it has none, as for
+// a local admin or an API key.
+func (c *WebSocketClient) RoleID() (uint, bool) {
+	return c.roleID, c.hasRole
+}
+
+// IsLocalAdmin reports whether the client connected as the local admin.
+func (c *WebSocketClient) IsLocalAdmin() bool {
+	return c.localAdmin
+}
+
+// UserID returns the ID of the user the client authenticated as when it connected, and "" when it has none, as
+// for a local admin or an API key.
+func (c *WebSocketClient) UserID() string {
+	return c.userID
+}
+
+// IsAPIKey reports whether the client authenticated with an API key when it connected, rather than with a
+// session.
+func (c *WebSocketClient) IsAPIKey() bool {
+	return c.isAPIKey
 }
 
 // StartHeartbeat starts sending periodic heartbeat messages to keep connections alive

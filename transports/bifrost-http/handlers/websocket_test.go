@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +16,42 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/valyala/fasthttp"
 )
+
+// TestBroadcastMarshaledMessageToSkipsRejectedClients checks that a client the filter rejects receives nothing,
+// while an accepted one receives the message: the rejected client's next message is a later broadcast to all.
+func TestBroadcastMarshaledMessageToSkipsRejectedClients(t *testing.T) {
+	h, addr, stop := startWebSocketTestServer(t)
+	defer stop()
+
+	allowed := dialWebSocket(t, addr)
+	defer allowed.Close()
+	waitForClientCount(t, h, 1)
+	allowedServerClient := snapshotClients(h)[0]
+	rejected := dialWebSocket(t, addr)
+	defer rejected.Close()
+	waitForClientCount(t, h, 2)
+
+	h.BroadcastMarshaledMessageTo([]byte(`{"type":"private"}`), func(client *WebSocketClient) bool {
+		return client == allowedServerClient
+	})
+	h.BroadcastMarshaledMessage([]byte(`{"type":"public"}`))
+
+	for _, c := range []struct {
+		conn *websocket.Conn
+		want string
+	}{{allowed, `{"type":"private"}`}, {rejected, `{"type":"public"}`}} {
+		if err := c.conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		_, payload, err := c.conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("read failed: %v", err)
+		}
+		if string(payload) != c.want {
+			t.Fatalf("first message = %s, want %s", payload, c.want)
+		}
+	}
+}
 
 // panicWatchLogger counts broadcast errors that carry a recovered panic.
 //
@@ -296,5 +333,63 @@ func TestWebSocketStopClosesClients(t *testing.T) {
 		t.Fatal("write to a stopped handler's client unexpectedly succeeded")
 	} else if strings.Contains(err.Error(), "panic") {
 		t.Fatalf("write after Stop panicked inside the websocket library: %v", err)
+	}
+}
+
+// TestWebSocketClientRecordsAPIKeyAuth checks that a client remembers whether its connect authenticated with an
+// API key. The test server stands in for the auth middleware: it marks a request as API-key auth when the
+// request carries the test header.
+func TestWebSocketClientRecordsAPIKeyAuth(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h := NewWebSocketHandler(ctx, nil)
+	r := router.New()
+	h.RegisterRoutes(r)
+	h.StartHeartbeat()
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := &fasthttp.Server{Handler: func(rc *fasthttp.RequestCtx) {
+		if string(rc.Request.Header.Peek("X-Test-Api-Key")) == "1" {
+			rc.SetUserValue(schemas.IsAPIKeyAuthContextKey, true)
+		}
+		r.Handler(rc)
+	}}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() {
+		h.Stop()
+		_ = srv.Shutdown()
+	}()
+
+	for _, tc := range []struct {
+		name   string
+		header string
+		want   bool
+	}{
+		{name: "session", want: false},
+		{name: "api key", header: "1", want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			headers := http.Header{}
+			if tc.header != "" {
+				headers.Set("X-Test-Api-Key", tc.header)
+			}
+			conn, resp, err := websocket.DefaultDialer.Dial("ws://"+ln.Addr().String()+"/ws", headers)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			if err != nil {
+				t.Fatalf("dial: %v", err)
+			}
+			defer conn.Close()
+			waitForClientCount(t, h, 1)
+			client := snapshotClients(h)[0]
+			if got := client.IsAPIKey(); got != tc.want {
+				t.Fatalf("IsAPIKey() = %v, want %v", got, tc.want)
+			}
+			_ = conn.Close()
+			waitForClientCount(t, h, 0)
+		})
 	}
 }
