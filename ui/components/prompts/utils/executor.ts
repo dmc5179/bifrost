@@ -5,6 +5,7 @@ import type { ModelParams } from "@/lib/types/prompts";
 import { getExampleBaseUrl } from "@/lib/utils/port";
 import { reduceResponsesOutput, responseError, toCompletionUsage, type ResponsesResult } from "./responsesOutput";
 import { toResponsesParams } from "./responsesParams";
+import { droppedWebSearch } from "./webSearch";
 import { parseResponsesSSE, reduceResponsesEvent } from "./responsesStream";
 
 export interface ExecutionConfig {
@@ -161,6 +162,7 @@ export async function executePrompt(
 			return;
 		}
 
+		if (result.extra_fields?.dropped_unsupported_tools?.includes("web_search")) droppedWebSearch.add(items);
 		const routing = result.extra_fields?.routing_info;
 		callbacks.onComplete(
 			Message.assistantResult({
