@@ -1,6 +1,6 @@
 import { Database, Landmark, Link2, Network, Shuffle, Split, Workflow } from "lucide-react";
 import { useTheme } from "next-themes";
-import type { ReactElement } from "react";
+import { useState, type ReactElement } from "react";
 import { cn } from "../utils";
 import { withBasePath } from "@/lib/utils/basePath";
 import { ProviderLabels } from "./logs";
@@ -91,22 +91,45 @@ export function providerIconUrl(provider: ProviderIconType, theme?: string): str
 
 type ProviderIconComponent = (props?: IconProps) => ReactElement;
 
-function createProviderIcon(provider: ProviderIconType): ProviderIconComponent {
-	const alt = ProviderLabels[provider as keyof typeof ProviderLabels] ?? provider;
-	return ({ size = "md", className = "", theme }: IconProps = {}) => {
-		const resolvedSize = resolveSize(size);
+/**
+ * A provider's logo. It sits next to the provider's name almost everywhere, so it is decorative and
+ * left out of the accessible name. If the file fails to load (an older server answering during a
+ * rolling deploy does not have it), the provider's initial takes its place instead of a broken image.
+ */
+function ProviderIconImage({ provider, size = "md", className = "", theme }: IconProps & { provider: ProviderIconType }) {
+	const resolvedSize = resolveSize(size);
+	const src = providerIconUrl(provider, theme);
+	const [failedSrc, setFailedSrc] = useState<string | null>(null);
+	if (failedSrc === src) {
+		const label = ProviderLabels[provider as keyof typeof ProviderLabels] ?? provider;
 		return (
-			<img
-				src={providerIconUrl(provider, theme)}
-				alt={alt}
-				width={resolvedSize}
-				height={resolvedSize}
-				loading="lazy"
-				decoding="async"
-				className={cn("object-contain", className)}
-			/>
+			<span
+				aria-hidden="true"
+				data-testid="provider-icon-fallback"
+				style={{ width: resolvedSize, height: resolvedSize, fontSize: resolvedSize * 0.6 }}
+				className={cn("bg-muted text-muted-foreground inline-flex items-center justify-center rounded font-semibold uppercase", className)}
+			>
+				{label.charAt(0)}
+			</span>
 		);
-	};
+	}
+	return (
+		<img
+			src={src}
+			alt=""
+			aria-hidden="true"
+			width={resolvedSize}
+			height={resolvedSize}
+			loading="lazy"
+			decoding="async"
+			onError={() => setFailedSrc(src)}
+			className={cn("object-contain", className)}
+		/>
+	);
+}
+
+function createProviderIcon(provider: ProviderIconType): ProviderIconComponent {
+	return (props: IconProps = {}) => <ProviderIconImage provider={provider} {...props} />;
 }
 
 // Provider Icons with theme awareness where applicable
